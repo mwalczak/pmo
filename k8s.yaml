@@ -141,6 +141,184 @@ spec:
     - port: 80
       targetPort: 8080
 ---
+# Every night: a copy of the database and the attachments in a restic repository on the server's second disk, and in
+# another one in Cloudflare R2. See "Backups" in the README.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup
+  namespace: pmo
+data:
+  # Repositories: on the server not encrypted, as it lies next to the original data and a password could only get lost.
+  repositories.sh: |
+    server() { (unset RESTIC_PASSWORD; restic -r /backups --insecure-no-password "$@"); }
+    r2() { restic -r "$R2_URL/pmo" "$@"; }
+  backup.sh: |
+    set -eu
+    . /scripts/repositories.sh
+    copy_to() {
+      # 10: there is no repository yet. Any other failure must not start a new one.
+      code=0; $1 cat config >/dev/null || code=$?
+      case $code in
+        0) ;;
+        10) $1 init ;;
+        *) exit $code ;;
+      esac
+      $1 unlock # only locks left by a run that died
+      $1 backup --host pmo /dump/pmo.dump /data/attachments
+      $1 forget --host pmo --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --keep-yearly 10 --prune
+      $1 check
+      $1 stats --mode raw-data
+    }
+    echo "Copy on the server's second disk"
+    copy_to server
+    df -h /backups
+    if [ -n "${R2_URL:-}" ]; then
+      echo 'Copy in R2'
+      copy_to r2
+    else
+      echo 'No copy in R2: there is no secret backup-r2'
+    fi
+  restore-database.sh: |
+    set -eu
+    # Into a new database, which takes the old one's place only when it is complete. The rename fails, changing nothing,
+    # while the API is connected.
+    psql -q -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS restored' -c 'CREATE DATABASE restored TEMPLATE template0'
+    pg_restore --exit-on-error -d restored /dump/pmo.dump
+    psql -q -d postgres -v ON_ERROR_STOP=1 \
+      -c 'BEGIN; ALTER DATABASE pmo RENAME TO replaced; ALTER DATABASE restored RENAME TO pmo; COMMIT' \
+      -c 'DROP DATABASE replaced'
+    echo 'Database restored'
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+  namespace: pmo
+spec:
+  schedule: '15 4 * * *' # after the backups of garden (3:30), dobre-mleko (3:45) and ecm (4:00)
+  timeZone: Europe/Warsaw
+  concurrencyPolicy: Forbid
+  # Still runs if the server was down at the time.
+  startingDeadlineSeconds: 43200
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels: { app: backup }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # The database goes first: files are written before their row, so every attachment in the dump has its file,
+          # unless it is deleted in these seconds.
+          initContainers:
+            - name: dump
+              image: postgres:17-alpine
+              command: [pg_dump, --format=custom, --compress=0, --file=/dump/pmo.dump] # restic compresses
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: pmo }
+                - { name: PGDATABASE, value: pmo }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: pmo, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: dump, mountPath: /dump }
+              resources:
+                limits: { memory: 128Mi }
+          containers:
+            - name: restic
+              image: restic/restic:0.20.0
+              command: [sh, /scripts/backup.sh]
+              env:
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              # R2_URL, its keys and the password of the copies there; made by hand, see the README.
+              envFrom: [{ secretRef: { name: backup-r2, optional: true } }]
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: attachments, mountPath: /data/attachments, readOnly: true }
+                - { name: backups, mountPath: /backups }
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { memory: 512Mi }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            - name: attachments
+              persistentVolumeClaim: { claimName: attachments }
+            # On the server's second disk. A plain directory, not a volume claim, so that deleting the namespace doesn't
+            # delete the copies. It must exist: without the disk the job fails, rather than fill the system disk.
+            - name: backups
+              hostPath: { path: /mnt/backup/pmo, type: Directory }
+---
+# Never runs by itself: the README says how to restore with it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore
+  namespace: pmo
+spec:
+  schedule: '0 0 1 1 *'
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: { app: restore }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          initContainers:
+            - name: fetch
+              image: restic/restic:0.20.0
+              # Files added since the copy stay on the disk.
+              command: [sh, -euc, '. /scripts/repositories.sh; $FROM restore "$SNAPSHOT" --host pmo --target /']
+              env:
+                - { name: SNAPSHOT, value: latest }
+                - { name: FROM, value: server } # or r2
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              envFrom: [{ secretRef: { name: backup-r2, optional: true } }]
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: attachments, mountPath: /data/attachments }
+                - { name: backups, mountPath: /backups }
+          containers:
+            - name: database
+              image: postgres:17-alpine
+              command: [sh, /scripts/restore-database.sh]
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: pmo }
+                - { name: PGDATABASE, value: pmo }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: pmo, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            - name: attachments
+              persistentVolumeClaim: { claimName: attachments }
+            - name: backups
+              hostPath: { path: /mnt/backup/pmo, type: Directory }
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
