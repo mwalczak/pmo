@@ -1,0 +1,56 @@
+name: Backups
+
+# The copies are made on the server by the CronJob in k8s.yaml. This only looks whether they are, because a failed job
+# there tells nobody, while GitHub e-mails about a failed workflow.
+on:
+  schedule:
+    - cron: '2 6 * * *' # after the nightly copy
+  workflow_dispatch: # makes a copy right away
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Make a copy now
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          JOB: backup-manual-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          ssh "debian@$VPS_HOST" "export KUBECONFIG=\$HOME/.kube/config JOB=$JOB; bash -s" <<'EOF'
+            kubectl -n pmo create job --from=cronjob/backup "$JOB"
+            for _ in $(seq 180); do
+              status=$(kubectl -n pmo get job "$JOB" -o jsonpath='{.status.conditions[?(@.status=="True")].type}')
+              case "$status" in *Complete* | *Failed*) break ;; esac
+              sleep 5
+            done
+            kubectl -n pmo logs -l job-name="$JOB" --all-containers --prefix --tail=300
+            case "$status" in *Complete*) ;; *) echo "::error::The copy was not made"; exit 1 ;; esac
+          EOF
+
+      - name: Check the age of the last good copy
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          last=$(ssh "debian@$VPS_HOST" \
+            'export KUBECONFIG=$HOME/.kube/config
+             sleep 5 # the CronJob notes a finished job after a moment
+             kubectl -n pmo get cronjob backup -o jsonpath="{.status.lastSuccessfulTime}"')
+          echo "Last good copy: ${last:-none}"
+          if [ -z "$last" ] || [ $(($(date +%s) - $(date -d "$last" +%s))) -gt 86400 ]; then
+            echo "::error::No good copy of the database and attachments in the last day. See: kubectl -n pmo get jobs"
+            exit 1
+          fi
